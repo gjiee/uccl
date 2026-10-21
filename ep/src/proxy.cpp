@@ -1,4 +1,5 @@
 #include "proxy.hpp"
+#include "ep_backend.hpp"
 #include "bench_utils.hpp"
 #include "d2h_queue_host.hpp"
 #include "ep_util.hpp"
@@ -108,7 +109,7 @@ void unmap_local_barrier_shm(std::string const& name, LocalBarrier* lb,
 Proxy::Proxy(Config const& cfg) : cfg_(cfg) {
   char const* transport = std::getenv("UCCL_EP_TRANSPORT");
   use_cxi_transport_ = transport && std::string(transport) == "cxi";
-  use_urma_transport_ = transport && std::string(transport) == "urma";
+  use_urma_transport_ = ep_uses_urma();
 
   if (get_cpu_affinity_disabled()) {
     cfg_.pin_thread = false;
@@ -377,6 +378,16 @@ void Proxy::init_common() {
           "UCCL_EP_TRANSPORT=urma requires atomic_buffer_ptr to be set");
     }
 
+    if (cfg_.thread_idx == 0 && !urma_main_allocation_) {
+      urma_main_allocation_ = UrmaTransport::acquire_buffer_ownership(
+          cfg_.gpu_buffer, cfg_.free_buffer_with_cuda_free_host,
+          cfg_.device_index);
+    }
+
+    // Device selection follows the NIC-local ordinal. Barrier setup below
+    // restores the node-local barrier ordinal before using ctx_.local_rank.
+    ctx_.local_rank = cfg_.nic_local_rank;
+
     int num_ranks = ctxs_for_all_ranks_.size();
     local_infos_.assign(num_ranks, RDMAConnectionInfo{});
     remote_infos_.assign(num_ranks, RDMAConnectionInfo{});
@@ -389,9 +400,9 @@ void Proxy::init_common() {
       auto transport = std::make_unique<UrmaTransport>();
       transport->init(ctx_);
       transport->register_main_buffer(cfg_.gpu_buffer, cfg_.total_size,
-                                      cfg_.local_rank);
+                                      cfg_.device_index);
       transport->register_atomic_buffer(atomic_buffer_ptr_, kAtomicBufferSize,
-                                        cfg_.local_rank);
+                                        cfg_.device_index);
       local_infos_[peer] = transport->local_info();
       if (!urma_transport_) urma_transport_ = transport.get();
       urma_transports_by_rank_[peer] = std::move(transport);
@@ -434,7 +445,10 @@ void Proxy::init_common() {
       }
       ctx_.num_local_ranks = static_cast<int>(local_ranks.size());
       ctx_.node_leader_rank = leader_rank;
-      ctx_.local_rank = cfg_.local_rank;
+      ctx_.local_rank = cfg_.barrier_local_rank >= 0 ? cfg_.barrier_local_rank
+                                                     : cfg_.local_rank;
+      if (ctx_.local_rank < 0 || ctx_.local_rank >= ctx_.num_local_ranks)
+        throw std::runtime_error("URMA barrier local rank out of range");
       ctx_.thread_idx = cfg_.thread_idx;
 
       if (ctx_.num_local_ranks > UCCL_MAX_LOCAL_RANKS) {
@@ -1639,26 +1653,15 @@ void Proxy::quiet(std::vector<uint64_t> wrs, std::vector<TransferCmd> cmds) {
 }
 
 void Proxy::destroy(bool free_gpu_buffer) {
-  if (urma_transport_) {
+  if (use_urma_transport()) {
     for (auto& transport : urma_transports_by_rank_) {
       if (transport) transport->destroy();
     }
     urma_transports_by_rank_.clear();
     urma_transport_ = nullptr;
     if (free_gpu_buffer && cfg_.gpu_buffer) {
-      cudaError_t e;
-      if (cfg_.free_buffer_with_cuda_free_host) {
-        e = cudaFreeHost(cfg_.gpu_buffer);
-        if (e != cudaSuccess)
-          fprintf(stderr, "[destroy] cudaFreeHost failed: %s\n",
-                  cudaGetErrorString(e));
-      } else {
-        e = cudaFree(cfg_.gpu_buffer);
-        if (e != cudaSuccess)
-          fprintf(stderr, "[destroy] cudaFree failed: %s\n",
-                  cudaGetErrorString(e));
-      }
-      if (e == cudaSuccess) cfg_.gpu_buffer = nullptr;
+      urma_main_allocation_.reset();
+      cfg_.gpu_buffer = nullptr;
     }
     acked_wrs_.clear();
     wr_id_to_start_time_.clear();

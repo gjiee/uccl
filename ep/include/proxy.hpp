@@ -166,6 +166,7 @@ class Proxy {
   size_t cxi_outstanding_ops_ = 0;
   uint64_t urma_last_barrier_sent_ = 0;
   bool use_urma_transport_ = false;
+  std::shared_ptr<void> urma_main_allocation_;
   UrmaTransport* urma_transport_ = nullptr;
   std::vector<std::unique_ptr<UrmaTransport>> urma_transports_by_rank_;
   size_t urma_outstanding_ops_ = 0;
