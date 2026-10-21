@@ -1,11 +1,14 @@
 #include "urma_transport.hpp"
 #include "common.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #ifndef USE_URMA
 // -----------------------------------------------------------------------
 // Stub build (USE_URMA not requested): every entry point throws.
@@ -66,6 +69,10 @@ urma_transport_mode_t urma_trans_mode_from_env() {
   // (UM is rejected client-side by liburma).
   return URMA_TM_RC;
 }
+void check_range(uint64_t offset, uint64_t bytes, uint64_t length) {
+  if (offset > length || bytes > length - offset)
+    throw std::out_of_range("URMA operation exceeds registered segment");
+}
 // Address of |offset| inside a remotely imported segment.  Prefer the
 // driver-assigned mapping address (MVA) and fall back to the registered VA.
 inline uint64_t remote_seg_addr(urma_target_seg_t const* tseg,
@@ -74,7 +81,16 @@ inline uint64_t remote_seg_addr(urma_target_seg_t const* tseg,
   return tseg->seg.ubva.va + offset;
 }
 }  // namespace
-UrmaTransport::~UrmaTransport() { destroy(); }
+UrmaTransport::~UrmaTransport() {
+  try {
+    destroy();
+  } catch (std::exception const& e) {
+    // Continuing would let CUDA buffers or op contexts be freed while DMA
+    // may still reference them. Teardown failure is deliberately fail-stop.
+    std::fprintf(stderr, "URMA teardown failed: %s\n", e.what());
+    std::terminate();
+  }
+}
 void UrmaTransport::unavailable() {
   throw std::runtime_error("UrmaTransport is unavailable");
 }
@@ -359,26 +375,26 @@ void UrmaTransport::connect_peer(int peer, RemoteConnInfo const& remote) {
 void UrmaTransport::post_write(int dst_rank, uint64_t wr_id,
                                uint64_t local_offset, uint64_t remote_offset,
                                uint32_t bytes, bool) {
-  if (dst_rank >= static_cast<size_t>(peers_.size()) || !peers_[dst_rank].tjetty) {
+  if (dst_rank < 0 || static_cast<size_t>(dst_rank) >= peers_.size() ||
+      !peers_[dst_rank].tjetty) {
     throw std::runtime_error("URMA peer is not connected");
   }
   if (!main_tseg_ || !main_buffer_) {
     throw std::runtime_error("URMA main buffer MR is not registered");
   }
-  if (local_offset + bytes > main_buffer_len_) {
-    throw std::runtime_error("URMA write local range exceeds main buffer");
-  }
+  check_range(local_offset, bytes, main_buffer_len_);
   Peer& p = peers_[dst_rank];
   if (!p.main_tseg) {
     throw std::runtime_error("URMA peer main seg is not imported");
   }
+  check_range(remote_offset, bytes, p.main_tseg->seg.len);
+  if (!bytes) throw std::invalid_argument("zero-length URMA write");
   op_contexts_.push_back({});
   OpContext& op = op_contexts_.back();
   op.wr_id = wr_id;
   op.is_write = true;
   urma_sge_t src_sge = {};
-  src_sge.addr =
-      reinterpret_cast<uint64_t>(main_buffer_) + local_offset;
+  src_sge.addr = reinterpret_cast<uint64_t>(main_buffer_) + local_offset;
   src_sge.len = bytes;
   src_sge.tseg = main_tseg_;
   urma_sge_t dst_sge = {};
@@ -395,9 +411,7 @@ void UrmaTransport::post_write(int dst_rank, uint64_t wr_id,
   wr.rw.src.num_sge = 1;
   wr.rw.dst.sge = &dst_sge;
   wr.rw.dst.num_sge = 1;
-  urma_jfs_wr_t* bad = nullptr;
-  check_urma(urma_post_jetty_send_wr(jetty_, &wr, &bad),
-             "urma_post_jetty_send_wr(write)");
+  submit(wr);
 }
 bool UrmaTransport::allocate_operand_slot(size_t& slot) {
   for (size_t i = 0; i < atomic_operand_used_.size(); ++i) {
@@ -417,13 +431,17 @@ void UrmaTransport::release_operand_slot(size_t slot) {
 void UrmaTransport::post_atomic_add(int dst_rank, uint64_t wr_id,
                                     uint64_t remote_atomic_offset,
                                     int64_t value, bool fence) {
-  if (dst_rank >= static_cast<size_t>(peers_.size()) || !peers_[dst_rank].tjetty) {
+  if (dst_rank < 0 || static_cast<size_t>(dst_rank) >= peers_.size() ||
+      !peers_[dst_rank].tjetty) {
     throw std::runtime_error("URMA peer is not connected");
   }
   Peer& p = peers_[dst_rank];
   if (!p.atomic_tseg) {
     throw std::runtime_error("URMA peer atomic seg is not imported");
   }
+  check_range(remote_atomic_offset, sizeof(uint64_t), p.atomic_tseg->seg.len);
+  if ((p.atomic_tseg->seg.ubva.va + remote_atomic_offset) % alignof(uint64_t))
+    throw std::invalid_argument("unaligned URMA atomic");
   size_t slot = 0;
   if (!allocate_operand_slot(slot)) {
     throw std::runtime_error("no free URMA atomic operand slot");
@@ -452,21 +470,19 @@ void UrmaTransport::post_atomic_add(int dst_rank, uint64_t wr_id,
   wr.faa.dst = &dst_sge;
   wr.faa.src = &src_sge;
   wr.faa.operand = static_cast<uint64_t>(value);
-  urma_jfs_wr_t* bad = nullptr;
-  check_urma(urma_post_jetty_send_wr(jetty_, &wr, &bad),
-             "urma_post_jetty_send_wr(fadd)");
+  submit(wr);
 }
 void UrmaTransport::post_barrier_atomic_add(int dst_rank, uint64_t wr_id,
                                             size_t slot, uint64_t value) {
-  if (dst_rank >= static_cast<size_t>(peers_.size()) || !peers_[dst_rank].tjetty) {
+  if (dst_rank < 0 || static_cast<size_t>(dst_rank) >= peers_.size() ||
+      !peers_[dst_rank].tjetty) {
     throw std::runtime_error("URMA peer is not connected");
   }
   Peer& p = peers_[dst_rank];
   if (!p.barrier_tseg) {
     throw std::runtime_error("URMA peer barrier seg is not imported");
   }
-  if (slot * sizeof(uint64_t) >=
-      p.barrier_tseg->seg.len) {
+  if (slot * sizeof(uint64_t) >= p.barrier_tseg->seg.len) {
     throw std::runtime_error("URMA barrier slot out of range");
   }
   size_t operand_slot = 0;
@@ -480,8 +496,7 @@ void UrmaTransport::post_barrier_atomic_add(int dst_rank, uint64_t wr_id,
   op.is_atomic = true;
   op.operand_slot = operand_slot;
   urma_sge_t dst_sge = {};
-  dst_sge.addr =
-      remote_seg_addr(p.barrier_tseg, slot * sizeof(uint64_t));
+  dst_sge.addr = remote_seg_addr(p.barrier_tseg, slot * sizeof(uint64_t));
   dst_sge.len = sizeof(uint64_t);
   dst_sge.tseg = p.barrier_tseg;
   urma_sge_t src_sge = {};
@@ -498,9 +513,7 @@ void UrmaTransport::post_barrier_atomic_add(int dst_rank, uint64_t wr_id,
   wr.faa.dst = &dst_sge;
   wr.faa.src = &src_sge;
   wr.faa.operand = value;
-  urma_jfs_wr_t* bad = nullptr;
-  check_urma(urma_post_jetty_send_wr(jetty_, &wr, &bad),
-             "urma_post_jetty_send_wr(barrier fadd)");
+  submit(wr);
 }
 uint64_t UrmaTransport::load_barrier_word(size_t slot) const {
   if (slot >= barrier_words_.size()) {
@@ -512,40 +525,57 @@ int UrmaTransport::poll(TransportCompletion* out, int max) {
   if (!jfc_ || max <= 0) return 0;
   // urma_poll_jfc documents at most 16 CRs per call for RDMA devices.
   if (max > 16) max = 16;
-  std::vector<urma_cr_t> crs(max);
-  int n = urma_poll_jfc(jfc_, max, crs.data());
+  urma_cr_t crs[16]{};
+  int n = urma_poll_jfc(jfc_, max, crs);
   if (n < 0) {
     throw std::runtime_error("urma_poll_jfc failed");
   }
   for (int i = 0; i < n; ++i) {
     auto* op = reinterpret_cast<OpContext*>(crs[i].user_ctx);
-    if (op) {
-      out[i].wr_id = op->wr_id;
-      out[i].is_write = op->is_write;
-      out[i].is_atomic = op->is_atomic;
-      if (op->operand_slot != static_cast<size_t>(-1)) {
-        release_operand_slot(op->operand_slot);
-      }
-      for (auto it = op_contexts_.begin(); it != op_contexts_.end(); ++it) {
-        if (&*it == op) {
-          op_contexts_.erase(it);
-          break;
-        }
-      }
-    } else {
-      out[i].wr_id = 0;
-      out[i].is_write = false;
-      out[i].is_atomic = false;
+    auto it = std::find_if(op_contexts_.begin(), op_contexts_.end(),
+                           [op](OpContext const& x) { return &x == op; });
+    if (it == op_contexts_.end()) {
+      failed_ = true;
+      throw std::runtime_error("unexpected URMA completion context");
     }
+    out[i] = {};
+    out[i].wr_id = it->wr_id;
+    out[i].is_write = it->is_write;
+    out[i].is_atomic = it->is_atomic;
+    if (it->operand_slot != static_cast<size_t>(-1))
+      release_operand_slot(it->operand_slot);
+    op_contexts_.erase(it);
+    if (crs[i].status != URMA_CR_SUCCESS) failed_ = true;
     out[i].data = crs[i].imm_data;
     out[i].is_recv_data = false;
-    out[i].status = crs[i].status == URMA_CR_SUCCESS
-                        ? 0
-                        : static_cast<int>(crs[i].status);
+    out[i].status =
+        crs[i].status == URMA_CR_SUCCESS ? 0 : static_cast<int>(crs[i].status);
   }
   return n;
 }
+void UrmaTransport::submit(urma_jfs_wr_t& wr) {
+  urma_jfs_wr_t* bad = nullptr;
+  int rc = failed_ ? URMA_EINVAL : urma_post_jetty_send_wr(jetty_, &wr, &bad);
+  if (rc != URMA_SUCCESS) {
+    auto& op = op_contexts_.back();
+    if (op.operand_slot != static_cast<size_t>(-1))
+      release_operand_slot(op.operand_slot);
+    op_contexts_.pop_back();
+    check_urma(rc, "urma_post_jetty_send_wr");
+  }
+}
+void UrmaTransport::drain() {
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  TransportCompletion out[16];
+  while (!op_contexts_.empty()) {
+    poll(out, 16);
+    if (std::chrono::steady_clock::now() >= deadline)
+      throw std::runtime_error("URMA teardown timed out with in-flight DMA");
+    std::this_thread::yield();
+  }
+}
 void UrmaTransport::destroy() {
+  drain();
   for (auto& p : peers_) {
     if (p.main_tseg) {
       (void)urma_unimport_seg(p.main_tseg);
@@ -606,5 +636,6 @@ void UrmaTransport::destroy() {
       (void)urma_uninit();
     }
   }
+  failed_ = false;
 }
 #endif  // USE_URMA
