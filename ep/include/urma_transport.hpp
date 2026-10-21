@@ -50,6 +50,9 @@ class UrmaTransport final : public EpTransport {
   [[noreturn]] static void unavailable();
 #ifdef USE_URMA
   ProxyCtx* ctx_ = nullptr;
+  bool failed_ = false;
+  void drain();
+  void submit(urma_jfs_wr_t& wr);
   urma_context_t* urma_ctx_ = nullptr;
   urma_jfce_t* jfce_ = nullptr;
   urma_jfc_t* jfc_ = nullptr;
